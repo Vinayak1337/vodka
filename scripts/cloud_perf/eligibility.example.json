@@ -1,0 +1,154 @@
+{
+  "schema": "vodka.eligibility.v1",
+  "signatures": [
+    {
+      "constant_dwords": 20,
+      "root_descriptors": 18,
+      "tables": 4,
+      "id": "synthetic-fit",
+      "candidates": [
+        {
+          "static_index": true,
+          "immutable": true,
+          "lifetime_proven": true,
+          "invalidation_proven": true,
+          "layout_compatible": true,
+          "replacement_compatible": true,
+          "all_accesses_proven": true,
+          "alias_free": true,
+          "kind": "raw_srv",
+          "host_va": 65536,
+          "view_bytes": 1024,
+          "last_byte_exclusive": 1024,
+          "gpu_written": false,
+          "id": "read0"
+        },
+        {
+          "static_index": true,
+          "immutable": true,
+          "lifetime_proven": true,
+          "invalidation_proven": true,
+          "layout_compatible": true,
+          "replacement_compatible": true,
+          "all_accesses_proven": true,
+          "alias_free": true,
+          "kind": "cbv",
+          "host_va": 65536,
+          "view_bytes": 1024,
+          "last_byte_exclusive": 1024,
+          "gpu_written": false,
+          "id": "constants"
+        },
+        {
+          "static_index": true,
+          "immutable": null,
+          "lifetime_proven": true,
+          "invalidation_proven": true,
+          "layout_compatible": true,
+          "replacement_compatible": true,
+          "all_accesses_proven": true,
+          "alias_free": true,
+          "kind": "raw_srv",
+          "host_va": 65536,
+          "view_bytes": 1024,
+          "last_byte_exclusive": 1024,
+          "gpu_written": false,
+          "id": "mutable"
+        }
+      ]
+    },
+    {
+      "constant_dwords": 20,
+      "root_descriptors": 18,
+      "tables": 5,
+      "id": "synthetic-over",
+      "candidates": [
+        {
+          "static_index": true,
+          "immutable": true,
+          "lifetime_proven": true,
+          "invalidation_proven": true,
+          "layout_compatible": true,
+          "replacement_compatible": true,
+          "all_accesses_proven": true,
+          "alias_free": true,
+          "kind": "raw_srv",
+          "host_va": 65536,
+          "view_bytes": 1024,
+          "last_byte_exclusive": 1024,
+          "gpu_written": false,
+          "id": "a"
+        },
+        {
+          "static_index": true,
+          "immutable": true,
+          "lifetime_proven": true,
+          "invalidation_proven": true,
+          "layout_compatible": true,
+          "replacement_compatible": true,
+          "all_accesses_proven": true,
+          "alias_free": true,
+          "kind": "raw_srv",
+          "host_va": 65536,
+          "view_bytes": 1024,
+          "last_byte_exclusive": 1024,
+          "gpu_written": false,
+          "id": "b"
+        }
+      ]
+    }
+  ],
+  "half_sites": [
+    {
+      "device_native16": true,
+      "shader_model_supported": true,
+      "dxil_valid": true,
+      "half_inputs": true,
+      "half_output": true,
+      "denormals_preserved": true,
+      "signed_zero_exact": true,
+      "nan_inf_exact": true,
+      "conversion_exact": true,
+      "contraction_disabled": true,
+      "unmodified_scalar": true,
+      "precision_proven": true,
+      "operation": "v_mul_f16",
+      "rounding": "nearest_even",
+      "id": "mul"
+    },
+    {
+      "device_native16": true,
+      "shader_model_supported": true,
+      "dxil_valid": true,
+      "half_inputs": true,
+      "half_output": true,
+      "denormals_preserved": true,
+      "signed_zero_exact": true,
+      "nan_inf_exact": true,
+      "conversion_exact": true,
+      "contraction_disabled": true,
+      "unmodified_scalar": true,
+      "precision_proven": true,
+      "operation": "v_sub_f16",
+      "rounding": "toward_zero",
+      "id": "sub"
+    },
+    {
+      "device_native16": null,
+      "shader_model_supported": true,
+      "dxil_valid": true,
+      "half_inputs": true,
+      "half_output": true,
+      "denormals_preserved": true,
+      "signed_zero_exact": true,
+      "nan_inf_exact": true,
+      "conversion_exact": true,
+      "contraction_disabled": true,
+      "unmodified_scalar": true,
+      "precision_proven": true,
+      "operation": "v_mul_f16",
+      "rounding": "nearest_even",
+      "id": "missing"
+    }
+  ]
+}

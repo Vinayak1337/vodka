@@ -1,0 +1,322 @@
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index b001615..9b5ae6f 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -648,6 +648,47 @@ mod tests {
+         }
+     }
+
++    // Each cache computes its settings once. Never mutate process-global
++    // environment variables underneath parallel tests.
++    #[test]
++    #[ignore = "probes host view limits in three isolated processes"]
++    fn fault_offset_cache_keys() {
++        use std::process::Command;
++        const CHILD: &str = "VODKA_TEST_FAULT_KEYS_CHILD";
++        const SWITCH: &str = "LARP_FAULT_OFFSET_GUARD";
++        if std::env::var_os(CHILD).is_some() {
++            let shader = crate::shader_cache::build_for_test();
++            let warm = translation_settings();
++            println!("FAULT_KEYS:{shader:02x?}|{warm:02x?}");
++            return;
++        }
++        let probe = |enabled: bool| {
++            let mut cmd = Command::new(std::env::current_exe().unwrap());
++            cmd.args([
++                "--exact",
++                "pipeline::manifest::tests::fault_offset_cache_keys",
++                "--ignored",
++                "--nocapture",
++            ])
++            .env(CHILD, "1")
++            .env_remove(SWITCH);
++            if enabled {
++                cmd.env(SWITCH, "1");
++            }
++            let out = cmd.output().unwrap();
++            assert!(out.status.success(), "child failed: {:?}", out.status);
++            let stdout = String::from_utf8(out.stdout).unwrap();
++            let (_, rest) = stdout.split_once("FAULT_KEYS:").expect("child probe");
++            let (shader, warm) = rest.lines().next().unwrap().split_once('|').unwrap();
++            (shader.to_owned(), warm.to_owned())
++        };
++        let off = probe(false);
++        let on = probe(true);
++        assert_eq!(off, probe(false));
++        assert_ne!(off.0, on.0, "shader cache collision");
++        assert_ne!(off.1, on.1, "warm-manifest collision");
++    }
++
+     #[test]
+     fn a_host_float_mode_changes_the_translation_identity() {
+         assert_ne!(translation_settings_for(0), translation_settings_for(1));
+diff --git a/crates/larp-gpu/src/shader_cache.rs b/crates/larp-gpu/src/shader_cache.rs
+index 8b7f31e..65d17ef 100644
+--- a/crates/larp-gpu/src/shader_cache.rs
++++ b/crates/larp-gpu/src/shader_cache.rs
+@@ -160,6 +160,11 @@ fn hash_source_normalized(hash: &mut blake3::Hasher, source: &str) {
+     hash.update(&norm);
+ }
+
++#[cfg(test)]
++pub(crate) fn build_for_test() -> [u8; 32] {
++    *build()
++}
++
+ fn build() -> &'static [u8; 32] {
+     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
+     BUILD.get_or_init(|| {
+diff --git a/crates/larp-shader/src/emit/bitcode.rs b/crates/larp-shader/src/emit/bitcode.rs
+index f2bd281..d92c995 100644
+--- a/crates/larp-shader/src/emit/bitcode.rs
++++ b/crates/larp-shader/src/emit/bitcode.rs
+@@ -1667,6 +1667,109 @@ impl Writer {
+ mod tests {
+     use super::*;
+
++    use crate::emit::lower::fault_fixture;
++
++    // Check the real memory path, not a separate copy of its control flow.
++    fn check_fault(m: &Module, guarded: bool) {
++        let Some(Term::CondBr(_, yes, join)) = m.term(0) else {
++            panic!("missing fault guard");
++        };
++        assert!(matches!(m.term(yes), Some(Term::Br(x)) if x == join));
++        assert!(matches!(m.term(join), Some(Term::Ret)));
++
++        // In this three-block graph only entry definitions dominate both arms.
++        let mut entry = HashSet::new();
++        let mut chain = Vec::new();
++        let mut stores = Vec::new();
++        let mut page = None;
++        for b in [0, yes, join] {
++            let mut seen = entry.clone();
++            for &i in &m.blocks[b].body {
++                let op = &m.insts[i as usize].op;
++                for_each_operand(op, |v| {
++                    if let V::Inst(id) = v {
++                        assert!(seen.contains(&id), "definition does not dominate use");
++                    }
++                });
++                match op {
++                    Op::Bin(Bin::URem, x, n) => {
++                        assert_eq!(m.int_value(*n), Some(4095));
++                        page = Some(*x);
++                        chain.push((b, Bin::URem, V::Inst(i)));
++                    }
++                    Op::Bin(kind @ (Bin::Add | Bin::Shl), x, y)
++                        if chain.last().is_some_and(|v| v.2 == *x || v.2 == *y) =>
++                    {
++                        chain.push((b, *kind, V::Inst(i)));
++                    }
++                    Op::Call(f, args)
++                        if m.funcs[*f as usize].name == "dx.op.rawBufferStore.i32" =>
++                    {
++                        stores.push(b);
++                        assert_eq!(Some(args[4]), page);
++                        assert_eq!(m.int_value(args[8]), Some(1));
++                        assert_eq!(m.int_value(args[9]), Some(4));
++                        // Shader::op may retain its UMin byte-address clamp.
++                        let offset = chain.last().expect("missing offset").2;
++                        if args[2] != offset {
++                            let V::Inst(idx) = args[2] else { panic!("constant offset") };
++                            let Op::Call(f, a) = &m.insts[idx as usize].op else {
++                                panic!("unexpected offset expression");
++                            };
++                            assert_eq!(m.funcs[*f as usize].name, "dx.op.binary.i32");
++                            assert_eq!(m.int_value(a[0]), Some(40));
++                            assert!(a[1..].contains(&offset));
++                        }
++                    }
++                    _ => {}
++                }
++                seen.insert(i);
++            }
++            if b == 0 {
++                entry = seen;
++            }
++        }
++        assert_eq!(stores, [yes]);
++        let site = if guarded { yes } else { 0 };
++        let ops: Vec<_> = chain.iter().map(|&(b, kind, _)| (b, kind)).collect();
++        assert_eq!(
++            ops,
++            [(site, Bin::URem), (site, Bin::Add), (site, Bin::Shl)],
++            "stop and inspect if the optimizer changes the fault arithmetic"
++        );
++    }
++
++    #[test]
++    fn fault_offset_placement_before_and_after_cleanup() {
++        for lane_guard in [false, true] {
++            for guarded in [false, true] {
++                let mut m = fault_fixture(Some(guarded), lane_guard).m;
++                check_fault(&m, guarded);
++                m.optimise(opt::MODULE);
++                check_fault(&m, guarded);
++                m.write();
++            }
++            let enabled = std::env::var("LARP_FAULT_OFFSET_GUARD").as_deref() == Ok("1");
++            let selected = fault_fixture(None, lane_guard).finish();
++            let explicit = fault_fixture(Some(enabled), lane_guard).finish();
++            assert_eq!(selected, explicit);
++        }
++    }
++
++    #[test]
++    #[ignore = "requires the Windows SDK DXIL validator"]
++    fn fault_offset_validates_both_containers() {
++        use crate::emit::validator::Validator;
++        let path = Validator::default_path().expect("set LARP_DXIL to the SDK validator");
++        let mut validator = Validator::load(Some(&path)).expect("load validator");
++        for lane_guard in [false, true] {
++            for guarded in [false, true] {
++                let mut dxil = fault_fixture(Some(guarded), lane_guard).finish();
++                validator.validate(&mut dxil).expect("valid synthetic DXIL");
++            }
++        }
++    }
++
+     #[test]
+     fn writer_record_bytes_and_finish_match_reference() {
+         let payloads: &[(&[u64], &[u8])] = &[
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index fcd8615..593aa1f 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -37,6 +37,22 @@ use super::meshexact::MeshExact;
+
+ type Why = &'static str;
+
++/// Opt in per process. Like the other translator switches, this is a cache input.
++fn guard_fault_offset() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("LARP_FAULT_OFFSET_GUARD").as_deref() == Ok("1"))
++}
++
++/// Byte offset of a fault note. Dword zero remains reserved.
++fn fault_offset(m: &mut Module, block: usize, page: V) -> V {
++    let places = m.i32(super::shader::MEMORY_FAULTS - 1);
++    let place = m.bin(block, Bin::URem, page, places);
++    let one = m.i32(1);
++    let place = m.bin(block, Bin::Add, place, one);
++    let two = m.i32(2);
++    m.bin(block, Bin::Shl, place, two)
++}
++
+ fn legacy_product(m: &mut Module, block: usize, a: V, b: V, fast: bool) -> V {
+     let product = m.bin(block, Bin::Mul, a, b);
+     if fast {
+@@ -5070,7 +5086,17 @@ impl<'a> Lower<'a> {
+     /// number is left for the host, for lanes that run (`guard`). Ends in a
+     /// block of its own (`self.cur`), after the note.
+     fn memory(&mut self, lo: V, hi: V, guard: Option<V>) -> (V, V) {
+-        use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
++        self.memory_with_fault_mode(lo, hi, guard, guard_fault_offset())
++    }
++
++    fn memory_with_fault_mode(
++        &mut self,
++        lo: V,
++        hi: V,
++        guard: Option<V>,
++        guarded_offset: bool,
++    ) -> (V, V) {
++        use super::shader::{MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+         let c = self.cur;
+         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+@@ -5109,16 +5135,14 @@ impl<'a> Lower<'a> {
+         if let Some(g) = guard {
+             missing = self.s.m.bin(c, Bin::And, missing, g);
+         }
+-        let places = k(self, MEMORY_FAULTS - 1);
+-        let place = self.s.m.bin(c, Bin::URem, page, places);
+-        let one = k(self, 1);
+-        let place = self.s.m.bin(c, Bin::Add, place, one);
+-        let k2 = k(self, 2);
+-        let place = self.s.m.bin(c, Bin::Shl, place, k2);
++        // Preserve instruction and constant creation order when unset.
++        let place = (!guarded_offset).then(|| fault_offset(&mut self.s.m, c, page));
+         let faults = self.s.root_uav_handle(SLOT_FAULTS);
+         let void = self.s.t.void;
+         let mask = self.s.m.i8(1);
+         let at = self.begin_guarded(Some(missing));
++        // Use the true successor, not the terminated predecessor `c`.
++        let place = place.unwrap_or_else(|| fault_offset(&mut self.s.m, self.cur, page));
+         self.s.op(
+             self.cur,
+             "rawBufferStore.i32",
+@@ -16820,3 +16844,60 @@ mod user_zero_tests {
+         assert!(!user_zero_for(false, HwStage::Ps));
+     }
+ }
++
++/// Drive the real directory lookup, guard, raw UAV store and continuation
++/// with dynamic compute IDs. No title code, assets or device are required.
++#[cfg(test)]
++pub(super) fn fault_fixture(mode: Option<bool>, lane_guard: bool) -> Shader {
++    use crate::native::ComputeIo;
++    use crate::{io, ir, resource, structure};
++
++    let native = NativeProgram {
++        stage: HwStage::Cs,
++        wave64: false,
++        vgprs: 8,
++        layout: vec![],
++        used: vec![],
++        io: StageIo::Cs(ComputeIo {
++            rsrc2: 0,
++            threads: [32, 1, 1],
++        }),
++        code: 0xbf81_0000u32.to_le_bytes().to_vec(), // synthetic s_endpgm
++    };
++    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
++    let st = structure::structure(&p).unwrap();
++    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
++    let io = io::raise(&p, &native).unwrap();
++    let parts = Parts {
++        native: &native,
++        p: &p,
++        st: &st,
++        res: &res,
++        io: &io,
++        inputs: vec![],
++        outputs: vec![],
++        prims: vec![],
++        mesh_stride: 0,
++    };
++    let shared = Shared::of(&parts);
++    let bad = HashMap::new();
++    let empty = HashSet::new();
++    let mut l = Lower::new(&parts, &shared, &bad, &empty, &empty, &empty);
++    let mut axis = |i| {
++        let Val::I32(v) = l.compute_id("threadId.i32", 93, i) else {
++            unreachable!();
++        };
++        v
++    };
++    let (lo, hi, enabled) = (axis(0), axis(1), axis(2));
++    let guard = lane_guard.then(|| {
++        let zero = l.s.m.i32(0);
++        l.s.m.cmp(l.cur, pred::NE, enabled, zero)
++    });
++    match mode {
++        Some(on) => l.memory_with_fault_mode(lo, hi, guard, on),
++        None => l.memory(lo, hi, guard),
++    };
++    l.s.m.terminate(l.cur, Term::Ret);
++    l.s
++}
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index 949685e..17643f3 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -100,6 +100,7 @@ pub fn sources() -> &'static [&'static str] {
+ pub const SWITCHES: &[&str] = &[
+     "LARP_CLASSIFIER_UINT",
+     "LARP_F16_NATIVE",
++    "LARP_FAULT_OFFSET_GUARD",
+     "LARP_INTERP_HIGH_HALF",
+     "LARP_LOOP_REPORT",
+     "LARP_MESH_EDGE_FLAGS",

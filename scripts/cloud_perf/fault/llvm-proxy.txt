@@ -1,0 +1,43 @@
+Generic LLVM 19.1.7 default<O2>; no target machine. Not the shader compiler.
+Verified both inputs and outputs. Input differences:
+--- early
++++ guarded
+@@ -3,11 +3,11 @@
+ entry:
+   %missing = icmp eq i32 %copy, 0
+   %write = and i1 %active, %missing
++  br i1 %write, label %fault, label %join
++fault:
+   %place = urem i32 %page, 4095
+   %slot = add i32 %place, 1
+   %offset = shl i32 %slot, 2
+-  br i1 %write, label %fault, label %join
+-fault:
+   call void @note(i32 %offset, i32 %page)
+   br label %join
+ join:
+
+EARLY after O2:
+; ModuleID = 'fault-proxy'
+source_filename = "fault-proxy"
+
+declare void @note(i32, i32) local_unnamed_addr
+
+define void @fixture(i32 %page, i32 %copy, i1 %active) local_unnamed_addr {
+entry:
+  %missing = icmp eq i32 %copy, 0
+  %write = and i1 %missing, %active
+  br i1 %write, label %fault, label %join
+
+fault:                                            ; preds = %entry
+  %place = urem i32 %page, 4095
+  %slot = shl nuw nsw i32 %place, 2
+  %offset = add nuw nsw i32 %slot, 4
+  tail call void @note(i32 %offset, i32 %page)
+  br label %join
+
+join:                                             ; preds = %fault, %entry
+  ret void
+}
+
+GUARDED after O2: identical to EARLY after O2.

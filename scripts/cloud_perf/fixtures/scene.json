@@ -1,0 +1,22 @@
+[
+  {
+    "source": "synthetic",
+    "scene": "fixture-day",
+    "build": "fixture-a",
+    "commit": "b41937665944205050d39aca516887a53b2796c9",
+    "hardware": "simulated",
+    "driver": "not-a-driver",
+    "compiler": "mock",
+    "preset": "fixed",
+    "toggles": {"trial": false},
+    "repeat": 1,
+    "output_px": [1920, 1080],
+    "internal_px": [1920, 1080],
+    "scaling": "native",
+    "frame_generation": false,
+    "cap_hz": "uncapped",
+    "warmup_frames": 1,
+    "expected_frames": 4,
+    "visual": null
+  }
+]

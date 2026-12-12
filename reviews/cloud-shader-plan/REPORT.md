@@ -1,5 +1,7 @@
 # Vodka shader review: pinned v0.6.3
 
+> Historical audit for the separate review branch. The engineering branch carries a newer five-file fault experiment and runnable tooling. Start at [the engineering guide](../../scripts/cloud_perf/ENGINEERING.md); do not reapply the older review patch here.
+
 **Decision:** no unproven runtime change. This branch adds review material and offline tests only. It does not apply the draft fault-offset patch or change RT, GI, settings, cache behavior, shader replacements, or workflows.
 
 Baseline: [skuza-oss/vodka v0.6.3](https://github.com/skuza-oss/vodka/tree/b41937665944205050d39aca516887a53b2796c9), exact commit `b41937665944205050d39aca516887a53b2796c9`. The initial clean checkout passed the supplied unchanged manifest preflight: five synthetic tests and metadata/anchor checks across 37 committed files, including 12 compute shaders. A different local runner base is not assumed equivalent.

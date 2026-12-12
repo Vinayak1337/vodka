@@ -1,0 +1,7 @@
+Application,ProcessID,SwapChainAddress,Dropped,TimeInSeconds,MsBetweenPresents,FrameIndex,GPUBusy,CPUBusy
+"fixture, synthetic",13,0xA,0,1.000000000,0,100,1,2
+"fixture, synthetic",13,0xA,0,1.080000000,80.000000,101,1,2
+"fixture, synthetic",13,0xA,0,1.081000001,1.000001,102,1,2
+"fixture, synthetic",13,0xA,0,1.083000002,2.000001,103,1,2
+"fixture, synthetic",13,0xA,0,1.086000003,3.000001,104,1,2
+"fixture, synthetic",13,0xA,0,1.090000004,4.000001,105,1,2

@@ -1,0 +1,171 @@
+diff --git a/crates/larp-shader/src/emit/bitcode/opt.rs b/crates/larp-shader/src/emit/bitcode/opt.rs
+index 43e7b2c..1dceceb 100644
+--- a/crates/larp-shader/src/emit/bitcode/opt.rs
++++ b/crates/larp-shader/src/emit/bitcode/opt.rs
+@@ -754,6 +754,11 @@ impl Module {
+             self.narrow_raw_loads();
+         }
+         if passes & DEAD != 0 {
++            // Once per process; included in the shader and warm-manifest keys.
++            static TRIM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++            if *TRIM.get_or_init(|| std::env::var("LARP_STRICT_MUL_SELECT").as_deref() == Ok("1")) {
++                self.trim_strict_mul_selects();
++            }
+             self.drop_dead();
+             self.dedup_barriers();
+         } else if passes & (FOLD | INT_RANGE | FIXED | LOADS | IDIOMS | WIDE | DOM_LOADS) != 0 {
+@@ -763,6 +768,67 @@ impl Module {
+         }
+     }
+
++    // No inference through a phi, load, undef, arbitrary predicate or arithmetic:
++    // both arms are literal normal floats and the condition is an integer
++    // comparison of a defined group-local ID with a literal. Restrict this
++    // proof to well-formed compute/mesh IR with a valid DXIL ID intrinsic.
++    fn normal_group_select(&self, v: V) -> bool {
++        let Some(&Op::Select(cond, t, f)) = self.op_of(v) else { return false };
++        if ![t, f].iter().all(|&x| self.f32_value(x).is_some_and(f32::is_normal)) {
++            return false;
++        }
++        let Some(&Op::Cmp(p, id, k)) = self.op_of(cond) else { return false };
++        if !(pred::EQ..=pred::SLE).contains(&p) || !matches!(self.int_k(k), Some((32, _))) {
++            return false;
++        }
++        if let Some(&[opcode]) = self.call_args(id, "dx.op.flattenedThreadIdInGroup.i32") {
++            return self.int_k(opcode) == Some((32, 96));
++        }
++        matches!(
++            self.call_args(id, "dx.op.threadIdInGroup.i32"),
++            Some(&[opcode, axis]) if self.int_k(opcode) == Some((32, 95))
++                && matches!(self.int_k(axis), Some((32, 0..=2)))
++        )
++    }
++
++    // Recognise only the residual guarded multiply shape after all algebra
++    // and contraction. Keep its original product, +0 arm and OTHER operand's
++    // exact OEQ (including its handling of denormals and signed zero).
++    fn trimmed_mul_guard(&self, value: V, strict: &[bool]) -> Option<Op> {
++        let &Op::Select(guard, zero, product @ V::Inst(mul)) = self.op_of(value)? else {
++            return None;
++        };
++        if self.f32_value(zero)?.to_bits() != 0 || (self.fast_fp && !strict[mul as usize]) {
++            return None;
++        }
++        let &Op::Bin(Bin::Mul, a, b) = self.op_of(product)? else { return None };
++        let &Op::Bin(Bin::Or, lhs, rhs) = self.op_of(guard)? else { return None };
++        let &Op::Cmp(pred::OEQ, x, zx) = self.op_of(lhs)? else { return None };
++        let &Op::Cmp(pred::OEQ, y, zy) = self.op_of(rhs)? else { return None };
++        if zx != zero || zy != zero || !((x == a && y == b) || (x == b && y == a)) {
++            return None;
++        }
++        let keep = if self.normal_group_select(x) {
++            rhs
++        } else if self.normal_group_select(y) {
++            lhs
++        } else {
++            return None;
++        };
++        Some(Op::Select(keep, zero, product))
++    }
++
++    fn trim_strict_mul_selects(&mut self) {
++        let strict = if self.fast_fp { self.strict_fp_insts() } else { Vec::new() };
++        for block in &self.blocks {
++            for &i in &block.body {
++                if let Some(op) = self.trimmed_mul_guard(V::Inst(i), &strict) {
++                    self.insts[i as usize].op = op;
++                }
++            }
++        }
++    }
++
+     fn barrier_mode(&self, inst_idx: u32) -> Option<u32> {
+         let Op::Call(f, args) = &self.insts[inst_idx as usize].op else {
+             return None;
+@@ -8059,6 +8125,76 @@ mod tests {
+     use super::*;
+     use crate::emit::shader::Shader;
+
++    #[test]
++    fn strict_mul_select_preserves_the_other_guard() {
++        for swap in [false, true] {
++            let mut m = Module::default();
++            let b = m.new_block();
++            let (ft, it) = (m.float(), m.int(32));
++            let ptr = m.global("varying", ft, 3);
++            let input = m.load(b, ptr);
++            let axis = m.i32(0);
++            let id = m.emit_dx_op(b, "threadIdInGroup.i32", Attr::ReadNone, it, 95, &[axis]);
++            let c = m.cmp(b, pred::NE, id, axis);
++            let left = m.f32((-2.0f32).to_bits());
++            let right = m.f32(3.0f32.to_bits());
++            let scale = m.select(b, c, left, right);
++            let zero = m.f32(0);
++            let (a, other) = if swap { (input, scale) } else { (scale, input) };
++            let mul = m.bin(b, Bin::Mul, a, other);
++            let test = m.cmp(b, pred::OEQ, input, zero);
++            let redundant = m.cmp(b, pred::OEQ, scale, zero);
++            let (x, y) = if swap { (redundant, test) } else { (test, redundant) };
++            let both = m.bin(b, Bin::Or, x, y);
++            let r = m.select(b, both, zero, mul);
++            m.store(b, ptr, r);
++            m.terminate(b, Term::Ret);
++
++            m.set_fast_fp(true);
++            m.trim_strict_mul_selects();
++            assert!(matches!(instruction(&m, r), Op::Select(g, ..) if *g == both));
++            m.set_fast_fp(false);
++            m.trim_strict_mul_selects();
++            m.drop_dead();
++            assert!(matches!(instruction(&m, r), Op::Select(g, z, p)
++                if (*g, *z, *p) == (test, zero, mul)));
++            for v in [both, redundant] {
++                assert!(matches!(v, V::Inst(i) if !m.blocks[b].body.contains(&i)));
++            }
++        }
++    }
++
++    #[test]
++    fn strict_mul_select_rejects_unproven_arms_and_conditions() {
++        let mut m = Module::default();
++        let b = m.new_block();
++        let (it, bt) = (m.int(32), m.int(1));
++        let zero = m.i32(0);
++        let id = m.emit_dx_op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, it, 96, &[]);
++        let c = m.cmp(b, pred::EQ, id, zero);
++        let normal = m.f32(1.0f32.to_bits());
++        let second = m.f32((-2.0f32).to_bits());
++        let valid = m.select(b, c, normal, second);
++        assert!(m.normal_group_select(valid));
++        for bits in [0, 0x8000_0000, 1, 0x807f_ffff, 0x7f80_0000, 0xff80_0000, 0x7fc0_0001, 0x7f80_0001] {
++            let rejected = m.f32(bits);
++            for (t, f) in [(normal, rejected), (rejected, normal)] {
++                let sel = m.select(b, c, t, f);
++                assert!(!m.normal_group_select(sel));
++            }
++        }
++        let undef = m.undef(bt);
++        let bad_axis = m.i32(3);
++        let bad_id = m.emit_dx_op(b, "threadIdInGroup.i32", Attr::ReadNone, it, 95, &[bad_axis]);
++        let bad_cmp = m.cmp(b, pred::NE, bad_id, zero);
++        let unknown = m.undef(it);
++        let unknown_cmp = m.cmp(b, pred::NE, id, unknown);
++        for cond in [undef, bad_cmp, unknown_cmp] {
++            let sel = m.select(b, cond, normal, second);
++            assert!(!m.normal_group_select(sel));
++        }
++    }
++
+     fn instruction(m: &Module, v: V) -> &Op {
+         let V::Inst(i) = v else {
+             panic!("expected an instruction")
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index 949685e..6309fc4 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -106,4 +106,5 @@ pub const SWITCHES: &[&str] = &[
+     "LARP_MESH_EXACT",
+     "LARP_SHADER_LOOP_LIMIT",
+     "LARP_SHADER_OPT",
++    "LARP_STRICT_MUL_SELECT",
+ ];
