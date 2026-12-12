@@ -1,0 +1,160 @@
+Linux x86_64
+git version 2.56.1
+Python 3.12.16
+
+$ git -C BASE rev-parse HEAD
+b41937665944205050d39aca516887a53b2796c9
+exit 0
+
+$ git -C BASE status --porcelain=v1 (clean)
+exit 0
+
+$ python3 -I -B cloud_checks.py --repo ../custom-vodka (supplied unchanged kit)
+test_atlas (__main__.DesignTests.test_atlas) ... ok
+test_fault_offsets (__main__.DesignTests.test_fault_offsets) ... ok
+test_inventory (__main__.DesignTests.test_inventory) ... ok
+test_lexical_only (__main__.DesignTests.test_lexical_only) ... ok
+test_unknowns_preserve_original (__main__.DesignTests.test_unknowns_preserve_original) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.008s
+
+OK
+Committed source matches b41937665944205050d39aca516887a53b2796c9 for 37 checked files.
+Uncommitted changes and compiled output are outside this audit.
+exit 0
+
+$ python3 -I -B fault/test_fault.py --repo BASE
+test_gate_and_cache_inputs (__main__.Fault.test_gate_and_cache_inputs) ... ok
+test_ir_shape (__main__.Fault.test_ir_shape) ... ok
+test_mixed_waves_and_collisions (__main__.Fault.test_mixed_waves_and_collisions) ... ok
+test_only_insertion_point_changes (__main__.Fault.test_only_insertion_point_changes) ... ok
+test_present_missing_disabled_and_unguarded (__main__.Fault.test_present_missing_disabled_and_unguarded) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.624s
+
+OK
+exit 0
+
+$ python3 -I -B fault/llvm_proxy.py
+Generic LLVM 19.1.7 default<O2>; no target machine. Not the shader compiler.
+Verified both inputs and outputs. Input differences:
+--- early
++++ guarded
+@@ -3,11 +3,11 @@
+ entry:
+   %missing = icmp eq i32 %copy, 0
+   %write = and i1 %active, %missing
++  br i1 %write, label %fault, label %join
++fault:
+   %place = urem i32 %page, 4095
+   %slot = add i32 %place, 1
+   %offset = shl i32 %slot, 2
+-  br i1 %write, label %fault, label %join
+-fault:
+   call void @note(i32 %offset, i32 %page)
+   br label %join
+ join:
+
+EARLY after O2:
+; ModuleID = 'fault-proxy'
+source_filename = "fault-proxy"
+
+declare void @note(i32, i32) local_unnamed_addr
+
+define void @fixture(i32 %page, i32 %copy, i1 %active) local_unnamed_addr {
+entry:
+  %missing = icmp eq i32 %copy, 0
+  %write = and i1 %missing, %active
+  br i1 %write, label %fault, label %join
+
+fault:                                            ; preds = %entry
+  %place = urem i32 %page, 4095
+  %slot = shl nuw nsw i32 %place, 2
+  %offset = add nuw nsw i32 %slot, 4
+  tail call void @note(i32 %offset, i32 %page)
+  br label %join
+
+join:                                             ; preds = %fault, %entry
+  ret void
+}
+
+GUARDED after O2: identical to EARLY after O2.
+exit 0
+
+$ python3 -I -B arithmetic/test_legacy_mul.py -v
+synthetic sites / newly exposed / disproven: 96 28 24
+test_all_class_masks_and_exec (__main__.LegacyTests.test_all_class_masks_and_exec) ... ok
+test_denormal_compare_and_arithmetic_modes (__main__.LegacyTests.test_denormal_compare_and_arithmetic_modes) ... ok
+test_depth_limit_and_dynamic_masks (__main__.LegacyTests.test_depth_limit_and_dynamic_masks) ... ok
+test_guard_changes_observable_zero_sign_in_both_orders (__main__.LegacyTests.test_guard_changes_observable_zero_sign_in_both_orders) ... ok
+test_model_site_count (__main__.LegacyTests.test_model_site_count) ... ok
+test_nonfinite_times_zero_including_unknown_load (__main__.LegacyTests.test_nonfinite_times_zero_including_unknown_load) ... ok
+test_positive_control_same_source_and_proven_nonzero (__main__.LegacyTests.test_positive_control_same_source_and_proven_nonzero) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.074s
+
+OK
+exit 0
+
+$ python3 -I -B arithmetic/test_followups.py -v
+aligned raw SRV: review only
+aligned CBV: review only
+dynamic index: descriptor: missing or unsafe evidence
+GPU producer: descriptor: missing or unsafe evidence
+lifetime unknown: descriptor: missing or unsafe evidence
+out of bounds: descriptor: unbounded or invalid range
+CBV at +16: descriptor: alignment
+no budget: descriptor: signature budget
+test_evidence (__main__.BindingTests.test_evidence) ... ok
+test_layout_and_budget (__main__.BindingTests.test_layout_and_budget) ... ok
+test_exact_binary16_oracle_vs_wide_then_narrow (__main__.HalfTests.test_exact_binary16_oracle_vs_wide_then_narrow) ... ok
+test_finite_roundtrip_and_nonfinite_classes (__main__.HalfTests.test_finite_roundtrip_and_nonfinite_classes) ... ok
+test_rounding_denormals_conversion_and_contraction (__main__.HalfTests.test_rounding_denormals_conversion_and_contraction) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.255s
+
+OK
+exit 0
+
+$ python3 -I -B rendering/check_shader_contracts.py --repo BASE
+test_all_codes_and_readback (__main__.Atlas.test_all_codes_and_readback) ... ok
+test_atlas_row_boundary_and_compact_records (__main__.Atlas.test_atlas_row_boundary_and_compact_records) ... ok
+test_class_zero_special_and_exchange_edges (__main__.Atlas.test_class_zero_special_and_exchange_edges) ... ok
+test_pair_paths_and_twins (__main__.Atlas.test_pair_paths_and_twins) ... ok
+test_only_complete_positive_evidence (__main__.Decisions.test_only_complete_positive_evidence) ... ok
+test_quad_contributions (__main__.Decisions.test_quad_contributions) ... ok
+test_static_evidence (__main__.PinnedSource.test_static_evidence) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.158s
+
+OK
+exit 0
+
+$ python3 -I -B measurement/test_frame_metrics.py -v
+test_absent_critical_path_not_derived_from_queues (__main__.FrameTests.test_absent_critical_path_not_derived_from_queues) ... ok
+test_cli (__main__.FrameTests.test_cli) ... ok
+test_control_and_paired_delta (__main__.FrameTests.test_control_and_paired_delta) ... ok
+test_nearest_rank (__main__.FrameTests.test_nearest_rank) ... ok
+test_no_pooling_or_duplicates (__main__.FrameTests.test_no_pooling_or_duplicates) ... ok
+test_partial_telemetry_does_not_bias_values (__main__.FrameTests.test_partial_telemetry_does_not_bias_values) ... ok
+test_reject_bad_frames (__main__.FrameTests.test_reject_bad_frames) ... ok
+test_reject_incomplete_or_invalid_header (__main__.FrameTests.test_reject_incomplete_or_invalid_header) ... ok
+test_reject_unmatched_block (__main__.FrameTests.test_reject_unmatched_block) ... ok
+test_union_overlap_gaps_and_nesting (__main__.FrameTests.test_union_overlap_gaps_and_nesting) ... ok
+test_warmup_and_intervals (__main__.FrameTests.test_warmup_and_intervals) ... ok
+
+----------------------------------------------------------------------
+Ran 11 tests in 0.221s
+
+OK
+exit 0
+
+$ git -C BASE apply --check /path/to/guard-fault-offset.patch
+exit 0
+
+Not run: Rust and runtime tests, actual DXIL validation/reflection, Windows/MSVC, D3D12 driver and hardware.

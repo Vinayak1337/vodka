@@ -1,0 +1,169 @@
+diff --git a/crates/larp-shader/src/emit/bitcode.rs b/crates/larp-shader/src/emit/bitcode.rs
+index f2bd281..8b0d755 100644
+--- a/crates/larp-shader/src/emit/bitcode.rs
++++ b/crates/larp-shader/src/emit/bitcode.rs
+@@ -1667,6 +1667,95 @@ impl Writer {
+ mod tests {
+     use super::*;
+
++    // Mirrors the guard shape in Lower::memory, using the production arithmetic
++    // helper, dynamic dispatch coordinates, a real root UAV and rawBufferStore.
++    fn fault_fixture(guarded: bool) -> crate::emit::shader::Shader {
++        use crate::emit::lower::fault_offset;
++        use crate::emit::shader::{SLOT_FAULTS, Shader};
++
++        let mut s = Shader::new(false);
++        s.threads = Some([32, 1, 1]);
++        let b = s.entry;
++        let mut axis = |n| {
++            let dim = s.m.i32(n);
++            s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[dim])
++        };
++        let (page, copy, enabled) = (axis(0), axis(1), axis(2));
++        let zero = s.m.i32(0);
++        let missing = s.m.cmp(b, pred::EQ, copy, zero);
++        let lane = s.m.cmp(b, pred::NE, enabled, zero);
++        let write = s.m.bin(b, Bin::And, missing, lane);
++        let place = (!guarded).then(|| fault_offset(&mut s.m, b, page));
++        let faults = s.root_uav_handle(SLOT_FAULTS);
++        let (yes, join) = (s.m.new_block(), s.m.new_block());
++        s.m.terminate(b, Term::CondBr(write, yes, join));
++        let place = place.unwrap_or_else(|| fault_offset(&mut s.m, yes, page));
++        let (u, mask, align) = (s.m.undef(s.t.i32), s.m.i8(1), s.m.i32(4));
++        s.op(
++            yes,
++            "rawBufferStore.i32",
++            Attr::NoUnwind,
++            s.t.void,
++            140,
++            &[faults, place, u, page, u, u, u, mask, align],
++        );
++        s.m.terminate(yes, Term::Br(join));
++        s.m.terminate(join, Term::Ret);
++        s
++    }
++
++    #[test]
++    fn fault_offset_placement_before_and_after_cleanup() {
++        for guarded in [false, true] {
++            for passes in [0, opt::MODULE] {
++                let mut m = fault_fixture(guarded).m;
++                if passes != 0 {
++                    m.optimise(passes);
++                }
++                let Some(Term::CondBr(_, yes, join)) = m.term(0) else {
++                    panic!("missing fault guard");
++                };
++                assert!(matches!(m.term(yes), Some(Term::Br(x)) if x == join));
++                assert!(matches!(m.term(join), Some(Term::Ret)));
++                let mut ops = Vec::new();
++                let mut stores = Vec::new();
++                for (b, block) in m.blocks.iter().enumerate() {
++                    for &i in &block.body {
++                        match &m.insts[i as usize].op {
++                            Op::Bin(op @ (Bin::URem | Bin::Add | Bin::Shl), ..) => {
++                                ops.push((b, *op));
++                            }
++                            Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.rawBufferStore.i32" => {
++                                stores.push(b);
++                            }
++                            _ => {}
++                        }
++                    }
++                }
++                assert_eq!(stores, [yes]);
++                let site = if guarded { yes } else { 0 };
++                assert_eq!(
++                    ops,
++                    [(site, Bin::URem), (site, Bin::Add), (site, Bin::Shl)],
++                    "stop and inspect the generated code if the optimizer changes placement"
++                );
++                m.write();
++            }
++        }
++    }
++
++    #[test]
++    #[ignore = "requires the Windows SDK DXIL validator"]
++    fn fault_offset_validates_both_containers() {
++        use crate::emit::validator::Validator;
++        let path = Validator::default_path().expect("set LARP_DXIL to the SDK validator");
++        let mut validator = Validator::load(Some(&path)).expect("load validator");
++        for guarded in [false, true] {
++            let mut dxil = fault_fixture(guarded).finish();
++            validator.validate(&mut dxil).expect("valid synthetic DXIL");
++        }
++    }
++
+     #[test]
+     fn writer_record_bytes_and_finish_match_reference() {
+         let payloads: &[(&[u64], &[u8])] = &[
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index fcd8615..5de970c 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -37,6 +37,22 @@ use super::meshexact::MeshExact;
+
+ type Why = &'static str;
+
++/// Opt in per process. Like the other translator switches, this is a cache input.
++fn guard_fault_offset() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("LARP_FAULT_OFFSET_GUARD").as_deref() == Ok("1"))
++}
++
++/// Byte offset of a fault note. Dword zero remains reserved.
++pub(super) fn fault_offset(m: &mut Module, block: usize, page: V) -> V {
++    let places = m.i32(super::shader::MEMORY_FAULTS - 1);
++    let place = m.bin(block, Bin::URem, page, places);
++    let one = m.i32(1);
++    let place = m.bin(block, Bin::Add, place, one);
++    let two = m.i32(2);
++    m.bin(block, Bin::Shl, place, two)
++}
++
+ fn legacy_product(m: &mut Module, block: usize, a: V, b: V, fast: bool) -> V {
+     let product = m.bin(block, Bin::Mul, a, b);
+     if fast {
+@@ -5070,7 +5086,7 @@ impl<'a> Lower<'a> {
+     /// number is left for the host, for lanes that run (`guard`). Ends in a
+     /// block of its own (`self.cur`), after the note.
+     fn memory(&mut self, lo: V, hi: V, guard: Option<V>) -> (V, V) {
+-        use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
++        use super::shader::{MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+         let c = self.cur;
+         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+@@ -5109,16 +5125,14 @@ impl<'a> Lower<'a> {
+         if let Some(g) = guard {
+             missing = self.s.m.bin(c, Bin::And, missing, g);
+         }
+-        let places = k(self, MEMORY_FAULTS - 1);
+-        let place = self.s.m.bin(c, Bin::URem, page, places);
+-        let one = k(self, 1);
+-        let place = self.s.m.bin(c, Bin::Add, place, one);
+-        let k2 = k(self, 2);
+-        let place = self.s.m.bin(c, Bin::Shl, place, k2);
++        // Preserve instruction and constant creation order when unset.
++        let place = (!guard_fault_offset()).then(|| fault_offset(&mut self.s.m, c, page));
+         let faults = self.s.root_uav_handle(SLOT_FAULTS);
+         let void = self.s.t.void;
+         let mask = self.s.m.i8(1);
+         let at = self.begin_guarded(Some(missing));
++        // Use the true successor, not the terminated predecessor `c`.
++        let place = place.unwrap_or_else(|| fault_offset(&mut self.s.m, self.cur, page));
+         self.s.op(
+             self.cur,
+             "rawBufferStore.i32",
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index 949685e..17643f3 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -100,6 +100,7 @@ pub fn sources() -> &'static [&'static str] {
+ pub const SWITCHES: &[&str] = &[
+     "LARP_CLASSIFIER_UINT",
+     "LARP_F16_NATIVE",
++    "LARP_FAULT_OFFSET_GUARD",
+     "LARP_INTERP_HIGH_HALF",
+     "LARP_LOOP_REPORT",
+     "LARP_MESH_EDGE_FLAGS",
