@@ -160,6 +160,11 @@ fn hash_source_normalized(hash: &mut blake3::Hasher, source: &str) {
     hash.update(&norm);
 }
 
+#[cfg(test)]
+pub(crate) fn build_for_test() -> [u8; 32] {
+    *build()
+}
+
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {

@@ -648,6 +648,47 @@ mod tests {
         }
     }
 
+    // Each cache computes its settings once. Never mutate process-global
+    // environment variables underneath parallel tests.
+    #[test]
+    #[ignore = "probes host view limits in three isolated processes"]
+    fn fault_offset_cache_keys() {
+        use std::process::Command;
+        const CHILD: &str = "VODKA_TEST_FAULT_KEYS_CHILD";
+        const SWITCH: &str = "LARP_FAULT_OFFSET_GUARD";
+        if std::env::var_os(CHILD).is_some() {
+            let shader = crate::shader_cache::build_for_test();
+            let warm = translation_settings();
+            println!("FAULT_KEYS:{shader:02x?}|{warm:02x?}");
+            return;
+        }
+        let probe = |enabled: bool| {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "pipeline::manifest::tests::fault_offset_cache_keys",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove(SWITCH);
+            if enabled {
+                cmd.env(SWITCH, "1");
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "child failed: {:?}", out.status);
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            let (_, rest) = stdout.split_once("FAULT_KEYS:").expect("child probe");
+            let (shader, warm) = rest.lines().next().unwrap().split_once('|').unwrap();
+            (shader.to_owned(), warm.to_owned())
+        };
+        let off = probe(false);
+        let on = probe(true);
+        assert_eq!(off, probe(false));
+        assert_ne!(off.0, on.0, "shader cache collision");
+        assert_ne!(off.1, on.1, "warm-manifest collision");
+    }
+
     #[test]
     fn a_host_float_mode_changes_the_translation_identity() {
         assert_ne!(translation_settings_for(0), translation_settings_for(1));

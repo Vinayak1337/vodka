@@ -1667,6 +1667,109 @@ impl Writer {
 mod tests {
     use super::*;
 
+    use crate::emit::lower::fault_fixture;
+
+    // Check the real memory path, not a separate copy of its control flow.
+    fn check_fault(m: &Module, guarded: bool) {
+        let Some(Term::CondBr(_, yes, join)) = m.term(0) else {
+            panic!("missing fault guard");
+        };
+        assert!(matches!(m.term(yes), Some(Term::Br(x)) if x == join));
+        assert!(matches!(m.term(join), Some(Term::Ret)));
+
+        // In this three-block graph only entry definitions dominate both arms.
+        let mut entry = HashSet::new();
+        let mut chain = Vec::new();
+        let mut stores = Vec::new();
+        let mut page = None;
+        for b in [0, yes, join] {
+            let mut seen = entry.clone();
+            for &i in &m.blocks[b].body {
+                let op = &m.insts[i as usize].op;
+                for_each_operand(op, |v| {
+                    if let V::Inst(id) = v {
+                        assert!(seen.contains(&id), "definition does not dominate use");
+                    }
+                });
+                match op {
+                    Op::Bin(Bin::URem, x, n) => {
+                        assert_eq!(m.int_value(*n), Some(4095));
+                        page = Some(*x);
+                        chain.push((b, Bin::URem, V::Inst(i)));
+                    }
+                    Op::Bin(kind @ (Bin::Add | Bin::Shl), x, y)
+                        if chain.last().is_some_and(|v| v.2 == *x || v.2 == *y) =>
+                    {
+                        chain.push((b, *kind, V::Inst(i)));
+                    }
+                    Op::Call(f, args)
+                        if m.funcs[*f as usize].name == "dx.op.rawBufferStore.i32" =>
+                    {
+                        stores.push(b);
+                        assert_eq!(Some(args[4]), page);
+                        assert_eq!(m.int_value(args[8]), Some(1));
+                        assert_eq!(m.int_value(args[9]), Some(4));
+                        // Shader::op may retain its UMin byte-address clamp.
+                        let offset = chain.last().expect("missing offset").2;
+                        if args[2] != offset {
+                            let V::Inst(idx) = args[2] else { panic!("constant offset") };
+                            let Op::Call(f, a) = &m.insts[idx as usize].op else {
+                                panic!("unexpected offset expression");
+                            };
+                            assert_eq!(m.funcs[*f as usize].name, "dx.op.binary.i32");
+                            assert_eq!(m.int_value(a[0]), Some(40));
+                            assert!(a[1..].contains(&offset));
+                        }
+                    }
+                    _ => {}
+                }
+                seen.insert(i);
+            }
+            if b == 0 {
+                entry = seen;
+            }
+        }
+        assert_eq!(stores, [yes]);
+        let site = if guarded { yes } else { 0 };
+        let ops: Vec<_> = chain.iter().map(|&(b, kind, _)| (b, kind)).collect();
+        assert_eq!(
+            ops,
+            [(site, Bin::URem), (site, Bin::Add), (site, Bin::Shl)],
+            "stop and inspect if the optimizer changes the fault arithmetic"
+        );
+    }
+
+    #[test]
+    fn fault_offset_placement_before_and_after_cleanup() {
+        for lane_guard in [false, true] {
+            for guarded in [false, true] {
+                let mut m = fault_fixture(Some(guarded), lane_guard).m;
+                check_fault(&m, guarded);
+                m.optimise(opt::MODULE);
+                check_fault(&m, guarded);
+                m.write();
+            }
+            let enabled = std::env::var("LARP_FAULT_OFFSET_GUARD").as_deref() == Ok("1");
+            let selected = fault_fixture(None, lane_guard).finish();
+            let explicit = fault_fixture(Some(enabled), lane_guard).finish();
+            assert_eq!(selected, explicit);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the Windows SDK DXIL validator"]
+    fn fault_offset_validates_both_containers() {
+        use crate::emit::validator::Validator;
+        let path = Validator::default_path().expect("set LARP_DXIL to the SDK validator");
+        let mut validator = Validator::load(Some(&path)).expect("load validator");
+        for lane_guard in [false, true] {
+            for guarded in [false, true] {
+                let mut dxil = fault_fixture(Some(guarded), lane_guard).finish();
+                validator.validate(&mut dxil).expect("valid synthetic DXIL");
+            }
+        }
+    }
+
     #[test]
     fn writer_record_bytes_and_finish_match_reference() {
         let payloads: &[(&[u64], &[u8])] = &[

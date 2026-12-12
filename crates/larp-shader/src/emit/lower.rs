@@ -37,6 +37,22 @@ use super::meshexact::MeshExact;
 
 type Why = &'static str;
 
+/// Opt in per process. Like the other translator switches, this is a cache input.
+fn guard_fault_offset() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FAULT_OFFSET_GUARD").as_deref() == Ok("1"))
+}
+
+/// Byte offset of a fault note. Dword zero remains reserved.
+fn fault_offset(m: &mut Module, block: usize, page: V) -> V {
+    let places = m.i32(super::shader::MEMORY_FAULTS - 1);
+    let place = m.bin(block, Bin::URem, page, places);
+    let one = m.i32(1);
+    let place = m.bin(block, Bin::Add, place, one);
+    let two = m.i32(2);
+    m.bin(block, Bin::Shl, place, two)
+}
+
 fn legacy_product(m: &mut Module, block: usize, a: V, b: V, fast: bool) -> V {
     let product = m.bin(block, Bin::Mul, a, b);
     if fast {
@@ -5070,7 +5086,17 @@ impl<'a> Lower<'a> {
     /// number is left for the host, for lanes that run (`guard`). Ends in a
     /// block of its own (`self.cur`), after the note.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>) -> (V, V) {
-        use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+        self.memory_with_fault_mode(lo, hi, guard, guard_fault_offset())
+    }
+
+    fn memory_with_fault_mode(
+        &mut self,
+        lo: V,
+        hi: V,
+        guard: Option<V>,
+        guarded_offset: bool,
+    ) -> (V, V) {
+        use super::shader::{MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -5109,16 +5135,14 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }
-        let places = k(self, MEMORY_FAULTS - 1);
-        let place = self.s.m.bin(c, Bin::URem, page, places);
-        let one = k(self, 1);
-        let place = self.s.m.bin(c, Bin::Add, place, one);
-        let k2 = k(self, 2);
-        let place = self.s.m.bin(c, Bin::Shl, place, k2);
+        // Preserve instruction and constant creation order when unset.
+        let place = (!guarded_offset).then(|| fault_offset(&mut self.s.m, c, page));
         let faults = self.s.root_uav_handle(SLOT_FAULTS);
         let void = self.s.t.void;
         let mask = self.s.m.i8(1);
         let at = self.begin_guarded(Some(missing));
+        // Use the true successor, not the terminated predecessor `c`.
+        let place = place.unwrap_or_else(|| fault_offset(&mut self.s.m, self.cur, page));
         self.s.op(
             self.cur,
             "rawBufferStore.i32",
@@ -16819,4 +16843,61 @@ mod user_zero_tests {
         assert!(!user_zero_for(true, HwStage::Cs));
         assert!(!user_zero_for(false, HwStage::Ps));
     }
+}
+
+/// Drive the real directory lookup, guard, raw UAV store and continuation
+/// with dynamic compute IDs. No title code, assets or device are required.
+#[cfg(test)]
+pub(super) fn fault_fixture(mode: Option<bool>, lane_guard: bool) -> Shader {
+    use crate::native::ComputeIo;
+    use crate::{io, ir, resource, structure};
+
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 0,
+            threads: [32, 1, 1],
+        }),
+        code: 0xbf81_0000u32.to_le_bytes().to_vec(), // synthetic s_endpgm
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let parts = Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        res: &res,
+        io: &io,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    };
+    let shared = Shared::of(&parts);
+    let bad = HashMap::new();
+    let empty = HashSet::new();
+    let mut l = Lower::new(&parts, &shared, &bad, &empty, &empty, &empty);
+    let mut axis = |i| {
+        let Val::I32(v) = l.compute_id("threadId.i32", 93, i) else {
+            unreachable!();
+        };
+        v
+    };
+    let (lo, hi, enabled) = (axis(0), axis(1), axis(2));
+    let guard = lane_guard.then(|| {
+        let zero = l.s.m.i32(0);
+        l.s.m.cmp(l.cur, pred::NE, enabled, zero)
+    });
+    match mode {
+        Some(on) => l.memory_with_fault_mode(lo, hi, guard, on),
+        None => l.memory(lo, hi, guard),
+    };
+    l.s.m.terminate(l.cur, Term::Ret);
+    l.s
 }
